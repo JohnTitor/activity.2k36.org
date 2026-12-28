@@ -58,6 +58,16 @@ type ErrorTracker = {
 
 const CONCURRENCY_LIMIT = 4;
 
+type PullRequestAction = { kind: ActivityItem["kind"]; verb: string };
+
+const MERGED_PULL_REQUEST: PullRequestAction = { kind: "pull_request_merged", verb: "Merged" };
+const PULL_REQUEST_ACTIONS = new Map<string | undefined, PullRequestAction>([
+  ["opened", { kind: "pull_request_opened", verb: "Opened" }],
+  ["reopened", { kind: "pull_request_reopened", verb: "Reopened" }],
+  ["closed", { kind: "pull_request_closed", verb: "Closed" }],
+  ["merged", MERGED_PULL_REQUEST],
+]);
+
 function repoHtmlUrl(repoName: string) {
   return `https://github.com/${repoName}`;
 }
@@ -325,28 +335,16 @@ function normalizeEventPreview(event: GitHubEvent): ActivityItem | null {
       number?: number;
       pull_request?: { number?: number };
     };
-    if (payload.action !== "opened" && payload.action !== "closed" && payload.action !== "reopened")
-      return null;
+    const action = PULL_REQUEST_ACTIONS.get(payload.action);
+    if (!action) return null;
 
     const prNumber = payload.pull_request?.number ?? payload.number;
     if (typeof prNumber !== "number") return null;
 
-    const title =
-      payload.action === "opened"
-        ? `Opened pull request #${prNumber}`
-        : payload.action === "reopened"
-          ? `Reopened pull request #${prNumber}`
-          : `Closed pull request #${prNumber}`;
-
     return {
       ...base,
-      kind:
-        payload.action === "opened"
-          ? "pull_request_opened"
-          : payload.action === "reopened"
-            ? "pull_request_reopened"
-            : "pull_request_closed",
-      title,
+      kind: action.kind,
+      title: `${action.verb} pull request #${prNumber}`,
       url: pullRequestHtmlUrl(repo.name, prNumber),
     };
   }
@@ -444,8 +442,7 @@ function needsPullRequestFetch(event: GitHubEvent): string | null {
       number?: number;
       pull_request?: PullRequestPayload;
     };
-    if (payload.action !== "opened" && payload.action !== "closed" && payload.action !== "reopened")
-      return null;
+    if (!PULL_REQUEST_ACTIONS.has(payload.action)) return null;
     const prPayload = extractPullRequestPayload(payload.pull_request);
     const needsTitle = !prPayload.title;
     const needsMerged = payload.action === "closed" && prPayload.merged == null;
@@ -522,8 +519,8 @@ async function normalizeEvent(
       number?: number;
       pull_request?: PullRequestPayload;
     };
-    if (payload.action !== "opened" && payload.action !== "closed" && payload.action !== "reopened")
-      return null;
+    const action = PULL_REQUEST_ACTIONS.get(payload.action);
+    if (!action) return null;
 
     const prPayload = extractPullRequestPayload(payload.pull_request);
     const prApiUrl = resolvePullRequestApiUrl(event, payload);
@@ -552,14 +549,7 @@ async function normalizeEvent(
       }
     }
 
-    const kind =
-      payload.action === "opened"
-        ? "pull_request_opened"
-        : payload.action === "reopened"
-          ? "pull_request_reopened"
-          : merged
-            ? "pull_request_merged"
-            : "pull_request_closed";
+    const { kind, verb } = payload.action === "closed" && merged ? MERGED_PULL_REQUEST : action;
 
     if (!url && typeof prNumber === "number") {
       url = pullRequestHtmlUrl(repo.name, prNumber);
@@ -567,16 +557,7 @@ async function normalizeEvent(
 
     if (!title) {
       const suffix = typeof prNumber === "number" ? ` #${prNumber}` : "";
-      title =
-        kind === "pull_request_merged"
-          ? `Merged pull request${suffix}`
-          : payload.action === "opened"
-            ? `Opened pull request${suffix}`
-            : payload.action === "reopened"
-              ? `Reopened pull request${suffix}`
-              : payload.action === "closed"
-                ? `Closed pull request${suffix}`
-                : `Pull request${suffix}`;
+      title = `${verb} pull request${suffix}`;
     }
 
     if (!url) return null;
