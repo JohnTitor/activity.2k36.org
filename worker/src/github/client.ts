@@ -120,7 +120,8 @@ function classifyErrorKind(
 
 function shouldRetryError(info: GitHubErrorInfo) {
   if (info.kind === "network" || info.kind === "timeout" || info.kind === "server") return true;
-  if (info.kind === "rate_limit") return true;
+  // Without retry-after, the limit only lifts at rateLimitReset (up to an hour away).
+  if (info.kind === "rate_limit") return info.retryAfter != null;
   return false;
 }
 

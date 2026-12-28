@@ -57,8 +57,6 @@ type ErrorTracker = {
 };
 
 const CONCURRENCY_LIMIT = 4;
-const REPO_CACHE_TTL_SECONDS = 300;
-const PR_CACHE_TTL_SECONDS = 180;
 
 function repoHtmlUrl(repoName: string) {
   return `https://github.com/${repoName}`;
@@ -162,33 +160,6 @@ function createLimiter(limit: number) {
   };
 }
 
-async function readCachedJson<T>(cache: Cache | null, url: string): Promise<T | null> {
-  if (!cache) return null;
-  try {
-    const res = await cache.match(new Request(url, { method: "GET" }));
-    if (!res) return null;
-    return (await res.json()) as T;
-  } catch {
-    return null;
-  }
-}
-
-async function writeCachedJson<T>(
-  cache: Cache | null,
-  url: string,
-  ttlSeconds: number,
-  data: T,
-): Promise<void> {
-  if (!cache) return;
-  const res = new Response(JSON.stringify(data), {
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": `public, max-age=${ttlSeconds}`,
-    },
-  });
-  await cache.put(new Request(url, { method: "GET" }), res);
-}
-
 async function fetchEventsPage(
   url: string,
   rateLimit: RateLimitInfo,
@@ -229,19 +200,11 @@ async function fetchEventsPage(
 async function fetchRepoForkStatus(
   repoApiUrl: string,
   memo: Map<string, boolean>,
-  cache: Cache | null,
   limiter: ReturnType<typeof createLimiter>,
   rateLimit: RateLimitInfo,
 ): Promise<boolean> {
   const cached = memo.get(repoApiUrl);
   if (typeof cached === "boolean") return cached;
-
-  const cachedJson = await readCachedJson<RepoApiResponse>(cache, repoApiUrl);
-  if (cachedJson) {
-    const isFork = cachedJson.fork === true;
-    memo.set(repoApiUrl, isFork);
-    return isFork;
-  }
 
   const result = await limiter(() => fetchGitHubJson<RepoApiResponse>(repoApiUrl));
   if (!result.ok) {
@@ -253,14 +216,12 @@ async function fetchRepoForkStatus(
   updateRateLimit(rateLimit, result.meta);
   const isFork = result.data.fork === true;
   memo.set(repoApiUrl, isFork);
-  await writeCachedJson(cache, repoApiUrl, REPO_CACHE_TTL_SECONDS, result.data);
   return isFork;
 }
 
 async function fetchPullRequest(
   prApiUrl: string,
   memo: Map<string, PullRequestMemoEntry>,
-  cache: Cache | null,
   limiter: ReturnType<typeof createLimiter>,
   rateLimit: RateLimitInfo,
 ): Promise<{ pr: PullRequestApiResponse | null; error?: GitHubErrorInfo }> {
@@ -272,12 +233,6 @@ async function fetchPullRequest(
     return { pr: cached ?? null };
   }
 
-  const cachedJson = await readCachedJson<PullRequestApiResponse>(cache, prApiUrl);
-  if (cachedJson) {
-    memo.set(prApiUrl, cachedJson);
-    return { pr: cachedJson };
-  }
-
   const result = await limiter(() => fetchGitHubJson<PullRequestApiResponse>(prApiUrl));
   if (!result.ok) {
     updateRateLimit(rateLimit, result.error);
@@ -287,7 +242,6 @@ async function fetchPullRequest(
 
   updateRateLimit(rateLimit, result.meta);
   memo.set(prApiUrl, result.data);
-  await writeCachedJson(cache, prApiUrl, PR_CACHE_TTL_SECONDS, result.data);
   return { pr: result.data };
 }
 
@@ -522,7 +476,6 @@ async function normalizeEvent(
   event: GitHubEvent,
   context: {
     prMemo: Map<string, PullRequestMemoEntry>;
-    cache: Cache | null;
     limiter: ReturnType<typeof createLimiter>;
     rateLimit: RateLimitInfo;
     tracker: ErrorTracker;
@@ -586,7 +539,6 @@ async function normalizeEvent(
       const { pr, error } = await fetchPullRequest(
         prApiUrl,
         context.prMemo,
-        context.cache,
         context.limiter,
         context.rateLimit,
       );
@@ -676,7 +628,6 @@ async function normalizeEvent(
       const { pr, error } = await fetchPullRequest(
         prApiUrl,
         context.prMemo,
-        context.cache,
         context.limiter,
         context.rateLimit,
       );
@@ -736,7 +687,6 @@ async function normalizeEvent(
       const { pr, error } = await fetchPullRequest(
         prApiUrl,
         context.prMemo,
-        context.cache,
         context.limiter,
         context.rateLimit,
       );
@@ -804,7 +754,6 @@ export async function getRecentActivity(options: {
   const prMemo = new Map<string, PullRequestMemoEntry>();
   const tracker: ErrorTracker = { partial: false };
   const rateLimit: RateLimitInfo = {};
-  const cache = typeof caches === "undefined" ? null : caches.default;
 
   const repoLimiter = createLimiter(CONCURRENCY_LIMIT);
   const prLimiter = createLimiter(CONCURRENCY_LIMIT);
@@ -831,42 +780,44 @@ export async function getRecentActivity(options: {
     const { events, nextUrl: next } = pageResult;
     if (!events.length) break;
 
-    const repoUrls = Array.from(new Set(events.map((event) => event.repo.url)));
-    await Promise.all(
-      repoUrls.map((repoUrl) =>
-        fetchRepoForkStatus(repoUrl, forkMemo, cache, repoLimiter, rateLimit),
-      ),
-    );
+    // Only look up repos/PRs for events we can show: Workers allow just 50 subrequests
+    // per invocation (Free plan), and Cache API calls count toward that limit too.
+    const displayable = events.filter((event) => normalizeEventPreview(event));
 
-    const candidates = events.filter((event) => !forkMemo.get(event.repo.url));
-    const prApiUrls = new Set<string>();
+    while (displayable.length > 0 && items.length < limit) {
+      const batch = displayable.splice(0, limit - items.length);
 
-    for (const event of candidates) {
-      const prApiUrl = needsPullRequestFetch(event);
-      if (prApiUrl) prApiUrls.add(prApiUrl);
-    }
+      const repoUrls = Array.from(new Set(batch.map((event) => event.repo.url)));
+      await Promise.all(
+        repoUrls.map((repoUrl) => fetchRepoForkStatus(repoUrl, forkMemo, repoLimiter, rateLimit)),
+      );
 
-    await Promise.all(
-      Array.from(prApiUrls).map((prUrl) =>
-        fetchPullRequest(prUrl, prMemo, cache, prLimiter, rateLimit),
-      ),
-    );
+      const candidates = batch.filter((event) => !forkMemo.get(event.repo.url));
+      const prApiUrls = new Set<string>();
 
-    for (const ev of candidates) {
-      const item = await normalizeEvent(ev, {
-        prMemo,
-        cache,
-        limiter: prLimiter,
-        rateLimit,
-        tracker,
-      });
-      if (!item) continue;
+      for (const event of candidates) {
+        const prApiUrl = needsPullRequestFetch(event);
+        if (prApiUrl) prApiUrls.add(prApiUrl);
+      }
 
-      if (seenUrls.has(item.url)) continue;
-      seenUrls.add(item.url);
+      await Promise.all(
+        Array.from(prApiUrls).map((prUrl) => fetchPullRequest(prUrl, prMemo, prLimiter, rateLimit)),
+      );
 
-      items.push(item);
-      if (items.length >= limit) break;
+      for (const ev of candidates) {
+        const item = await normalizeEvent(ev, {
+          prMemo,
+          limiter: prLimiter,
+          rateLimit,
+          tracker,
+        });
+        if (!item) continue;
+
+        if (seenUrls.has(item.url)) continue;
+        seenUrls.add(item.url);
+
+        items.push(item);
+      }
     }
 
     if (items.length >= limit) break;
